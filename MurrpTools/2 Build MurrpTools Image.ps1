@@ -15,6 +15,9 @@ PE drivers from the WinPE_Drivers folder will be integrated into the image to im
 .PARAMETER ISOImage
 Optional path to a Windows 10/11 installation ISO file. When specified, skips the file picker dialog.
 
+.PARAMETER UseDriversList
+Optional switch used to specify to use the WinPE_Drivers.txt file in the WinPE_Drivers to select which INF driver files to import instead of recursively selecting all drivers in the WinPE_Drivers directory. Text file should be one INF file path per line.
+
 .EXAMPLE
 PS> .\2 Build MurrpTools Image.ps1
 Launches a file picker to select the Windows ISO interactively
@@ -30,10 +33,11 @@ Uses the specified ISO file without prompting
 #>
 [CmdletBinding()]
 param (
-    [string]$ISOImage
+    [string]$ISOImage,
+    [switch]$UseDriversList
 )
 
-$MurrpToolsVersion = "v1.2.3"
+$MurrpToolsVersion = "v1.3.0"
 
 function Exit-Script {
     param(
@@ -297,9 +301,7 @@ function Copy-WithProgress {
             Copy-Item -Path $file.FullName -Destination $destinationFile -Force -Verbose:$verbose
 
             # Update progress
-            Write-Progress -Activity "Copying files..." `
-            -Status "Copying $relativePath" `
-            -PercentComplete (($currentFile / $totalFiles) * 100)
+            Write-Progress -Activity "Copying files..." -Status "Copying $relativePath" -PercentComplete (($currentFile / $totalFiles) * 100)
         }
 
         Write-Progress -Activity "Copying files..." -Completed
@@ -492,34 +494,85 @@ function Add-Services {
     }
 }
 
-function Add-Drivers {    
-    Write-Host "`nAdding Windows PE Drivers provided by user..."
-    #Rename any Autorun.inf file to Autorun.inf.disabled to prevent Add-WindowsDriver from failing
-    Get-ChildItem -Path $driversDir -Recurse -Filter "Autorun.inf" | ForEach-Object {
-        Rename-Item -Path $_.FullName -NewName "Autorun.inf.disabled" -Force -Verbose:$verbose
-    }
-    # Add drivers to the mounted WIM
-    try {
-        Add-WindowsDriver -Driver $driversDir -Recurse -Path $mountDir -Verbose | Out-Host
-        Write-Host "`nDrivers added successfully."
-    }
-    catch {
-        Write-Host ""
-        if (-not $ISOImage) {
-            Write-Warning "Failed to add some drivers due to the following error: $_"
-            Write-Host "`nIt is typical for some drivers to fail to be added. If most drivers above succeeded, you can choose to continue.`nOtherwise if no drivers were added there might be something wrong.`n"
-            $ContinueOnError = Read-Host "Would you like to continue with what drivers were added? (Y/N)"
-            if ($ContinueOnError -notin @("Y", "y", "Yes", "yes")) {
-                Write-ErrorLog "Operation aborted by user due to driver addition failure."
-                Exit-Script $false
-            } else {
-                Write-Host "Continuing with current drivers..." -ForegroundColor Yellow
-                Start-Sleep 2
+function Add-Drivers {
+    if ($UseDriversList) {
+        Write-Host "`nAdding curated Windows PE drivers specified in WinPE_Drivers.txt ..."
+
+        $DriverManifest = Join-Path $driversDir 'WinPE_Drivers.txt'
+
+        if (-not (Test-Path -LiteralPath $DriverManifest -PathType Leaf)) {
+            throw "Curated driver manifest was not found: $DriverManifest"
+        }
+
+        # WinPE_Drivers.txt contains INF paths relative to $driversDir.
+        # Resolve each manifest entry into a full path before validation/injection.
+        $SelectedInf = @(
+            Get-Content -LiteralPath $DriverManifest | ForEach-Object {
+                    $RelativePath = $_.Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($RelativePath)) {Join-Path $driversDir $RelativePath}
+                }
+        )
+
+        if ($SelectedInf.Count -eq 0) {
+            throw "Curated driver manifest contains no INF paths: $DriverManifest"
+        }
+
+        $MissingInf = @($SelectedInf | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf)})
+
+        if ($MissingInf.Count -gt 0) {
+            $MissingList = $MissingInf -join "`r`n"
+            throw "The following selected driver INFs are missing:`r`n$MissingList"
+        }
+
+        $Added = 0
+
+        foreach ($Inf in $SelectedInf) {
+            $Added++
+
+            Write-Progress -Activity 'Adding curated Windows PE drivers' -Status $Inf -PercentComplete (($Added / $SelectedInf.Count) * 100)
+
+            try {
+                Write-Host "Adding driver [$Added/$($SelectedInf.Count)]: $Inf"
+
+                Add-WindowsDriver -Path $mountDir -Driver $Inf -ErrorAction Stop | Out-Host
             }
-        } else {
-            Write-Warning "Failed to add some drivers due to the following error: $_"
-            Write-Host "Continuing current drivers..." -ForegroundColor Yellow
-            Start-Sleep 5
+            catch {
+                Write-Progress -Activity 'Adding curated Windows PE drivers' -Completed
+                throw "Failed to add driver '$Inf': $($_.Exception.Message)"
+            }
+        }
+
+        Write-Progress -Activity 'Adding curated Windows PE drivers' -Completed
+        Write-Host "`nSuccessfully added $Added curated driver packages."
+    } else {
+        Write-Host "`nAdding Windows PE Drivers from the WinPE_Drivers folder recursively..."
+        #Rename any Autorun.inf file to Autorun.inf.disabled to prevent Add-WindowsDriver from failing
+        Get-ChildItem -Path $driversDir -Recurse -Filter "Autorun.inf" | ForEach-Object {
+            Rename-Item -Path $_.FullName -NewName "Autorun.inf.disabled" -Force -Verbose:$verbose
+        }
+        # Add drivers to the mounted WIM
+        try {
+            Add-WindowsDriver -Driver $driversDir -Recurse -Path $mountDir -Verbose | Out-Host
+            Write-Host "`nDrivers added successfully."
+        }
+        catch {
+            Write-Host ""
+            if (-not $ISOImage) {
+                Write-Warning "Failed to add some drivers due to the following error: $_"
+                Write-Host "`nIt is typical for some drivers to fail to be added. If most drivers above succeeded, you can choose to continue.`nOtherwise if no drivers were added there might be something wrong.`n"
+                $ContinueOnError = Read-Host "Would you like to continue with what drivers were added? (Y/N)"
+                if ($ContinueOnError -notin @("Y", "y", "Yes", "yes")) {
+                    Write-ErrorLog "Operation aborted by user due to driver addition failure."
+                    Exit-Script $false
+                } else {
+                    Write-Host "Continuing with current drivers..." -ForegroundColor Yellow
+                    Start-Sleep 2
+                }
+            } else {
+                Write-Warning "Failed to add some drivers due to the following error: $_"
+                Write-Host "Continuing current drivers..." -ForegroundColor Yellow
+                Start-Sleep 5
+            }
         }
     }
 }
